@@ -6,6 +6,7 @@ import androidx.test.core.app.ApplicationProvider
 import com.example.ui.noorup.NoorUpViewModel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import java.time.LocalDate
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -120,6 +121,52 @@ class QadaTrackingTest {
         viewModel.fulfillQada("Witr")
         assertEquals("Witr pending should be 0", 0, viewModel.qadaCounts.value["Witr"])
         assertEquals("Fulfilled count should be 2", 2, viewModel.totalMadeUpQada.value)
+    }
+
+    @Test
+    fun `consistency history lists every date from tracking start without gaps`() {
+        val prefs = app.getSharedPreferences("noorup_prefs", Context.MODE_PRIVATE)
+        val today = LocalDate.now()
+        val start = today.minusDays(3)
+        prefs.edit()
+            .putBoolean("migration_zero_state_clean_v4", true)
+            .putString("prayer_tracking_start_date", start.toString())
+            .putBoolean("prayer_habit_${start}_ফজর", true)
+            .commit()
+
+        val keys = vm().consistencyHistory.value.map { it.dateKey }
+
+        assertEquals("today must always be present", today.toString(), keys.first())
+        assertEquals("spine must reach the tracking start", start.toString(), keys.last())
+        assertEquals("no date may be skipped", 4, keys.size)
+        assertEquals("no duplicates", 4, keys.distinct().size)
+    }
+
+    @Test
+    fun `fulfilling qada completes the owed date and drops pending count`() {
+        val prefs = app.getSharedPreferences("noorup_prefs", Context.MODE_PRIVATE)
+        val today = LocalDate.now()
+        val missedDay = today.minusDays(1)
+        prefs.edit()
+            .putBoolean("migration_zero_state_clean_v4", true)
+            .putString("prayer_tracking_start_date", missedDay.toString())
+            .commit()
+
+        val viewModel = vm()
+        viewModel.refreshConsistencyHistory()
+        assertEquals("one unpaid Fajr on the owed day", 1, viewModel.qadaCounts.value["Fajr"])
+
+        viewModel.fulfillQada("Fajr")
+
+        assertEquals("pending Fajr must drop", 0, viewModel.qadaCounts.value["Fajr"])
+        assertEquals("fulfilled total must rise", 1, viewModel.totalMadeUpQada.value)
+        assertTrue(
+            "the owed date must now be recorded as completed",
+            prefs.getBoolean("prayer_habit_${missedDay}_ফজর", true)
+        )
+        val day = viewModel.consistencyHistory.value.first { it.dateKey == missedDay.toString() }
+        assertEquals("timeline must count the makeup", 1, day.completedCount)
+        assertEquals(listOf("Fajr"), viewModel.makeupPrayers(missedDay.toString()))
     }
 
     @Test

@@ -6569,6 +6569,18 @@ fun AiAssistantScreen(viewModel: NoorUpViewModel) {
 }
 
 // --- AnalyticsScreen: Prayer Consistency & Qada Analytics ---
+/** Ledger keys are English; the Bangla UI must not show them raw. */
+private fun qadaPrayerLabel(en: String, isEnglish: Boolean): String =
+    if (isEnglish) en else when (en) {
+        "Fajr" -> "ফজর"
+        "Dhuhr" -> "যোহর"
+        "Asr" -> "আসর"
+        "Maghrib" -> "মাগরিব"
+        "Isha" -> "এশা"
+        "Witr" -> "বিতর"
+        else -> en
+    }
+
 @Composable
 fun AnalyticsScreen(viewModel: NoorUpViewModel) {
     // Crescent Journey / Friday Reflection are nested routes inside the Stats tab (no new bottom tab).
@@ -6642,8 +6654,10 @@ private fun StatsOverview(viewModel: NoorUpViewModel) {
     // Recalculate date-based Qada whenever this screen is opened.
     LaunchedEffect(Unit) { viewModel.refreshConsistencyHistory() }
 
-    val totalCompleted7Days = consistencyHistory.sumOf { it.completedCount }
-    val totalMandatory7Days = consistencyHistory.sumOf { it.totalCount }
+    // Seven completed days ending yesterday, matching the Journey rule that today is not scored yet.
+    val healthWindow = consistencyHistory.filter { it.dateKey != journeyToday.toString() }.take(7)
+    val totalCompleted7Days = healthWindow.sumOf { it.completedCount }
+    val totalMandatory7Days = healthWindow.sumOf { it.totalCount }
     val overallHealthPercent = if (totalMandatory7Days > 0) (totalCompleted7Days * 100) / totalMandatory7Days else 0
     val overallHealthProgress = if (totalMandatory7Days > 0) totalCompleted7Days.toFloat() / totalMandatory7Days.toFloat() else 0f
     val totalPendingQada = qadaCounts.values.sum()
@@ -6928,7 +6942,7 @@ private fun StatsOverview(viewModel: NoorUpViewModel) {
                     fontWeight = FontWeight.Bold
                 )
             }
-            if (consistencyHistory.isEmpty()) {
+            if (consistencyHistory.none { it.completedCount > 0 }) {
                 item {
                     GlassCard {
                         Column(
@@ -7048,6 +7062,7 @@ private fun StatsOverview(viewModel: NoorUpViewModel) {
                                 softWrap = false
                             )
                         }
+                        val makeup = remember(record.dateKey, journeyRevision) { viewModel.makeupPrayers(record.dateKey) }
                         if (day != null) {
                             Spacer(modifier = Modifier.height(10.dp))
                             PrayerDayIndicators(
@@ -7055,6 +7070,15 @@ private fun StatsOverview(viewModel: NoorUpViewModel) {
                                 completedColor = MaterialTheme.colorScheme.primary,
                                 missedColor = MaterialTheme.colorScheme.onSurfaceVariant,
                                 mutedColor = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (makeup.isNotEmpty()) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                (if (isEnglish) "Qada made up: " else "কাজা আদায়: ") +
+                                    makeup.joinToString(", ") { qadaPrayerLabel(it, isEnglish) },
+                                color = GoldAccent,
+                                fontSize = 11.sp
                             )
                         }
                     }

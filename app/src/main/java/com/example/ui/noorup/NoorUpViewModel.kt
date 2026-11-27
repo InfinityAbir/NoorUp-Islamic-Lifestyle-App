@@ -23,6 +23,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
+import java.time.LocalDate
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
@@ -2388,6 +2389,8 @@ class NoorUpViewModel(application: Application) : AndroidViewModel(application) 
         val MANDATORY_PRAYERS = listOf("ফজর", "যোহর", "আসর", "মাগরিব", "এশা")
         val ALL_QADA_PRAYERS = listOf("Fajr", "Dhuhr", "Asr", "Maghrib", "Isha", "Witr")
         const val MAX_TASBIH_GOAL = 100000
+        /** Upper bound on the consistency timeline spine, matching the history scans elsewhere. */
+        private const val HISTORY_MAX_DAYS = 365
         private const val AI_HISTORY_MESSAGES = 8
         private const val MIGRATION_CLEAN_MOCK_V4 = "migration_zero_state_clean_v4"
     }
@@ -2442,53 +2445,106 @@ class NoorUpViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    /** A continuous week makes gaps visible and lets users fill in any recent date. */
-    private fun computeConsistencyHistory(habitMap: Map<String, Boolean> = _habitPrayers.value): List<DailyRecord> {
-        val historyList = mutableListOf<DailyRecord>()
-        val todayKey = getTodayDateKey()
-        val todayCompleted = habitMap.values.count { it }
-        val hasLoggedToday = prefs.getBoolean("user_has_logged_$todayKey", false) || todayCompleted > 0
+    /**
+     * One row per calendar date, newest first, with no gaps: every date from the tracking start
+     * (or the earliest record found) through today.
+     *
+     * Counts are read from the same `prayer_habit_*` flags the rest of the app uses, so the
+     * timeline, the ✓/✕ indicators, the Qada ledger and the Crescent Journey always describe the
+     * same day the same way. The old version only listed days that already had a
+     * `user_has_logged_*` flag plus a cached count key, which silently dropped whole dates.
+     */
+    private fun computeConsistencyHistory(): List<DailyRecord> {
+        cleanLegacyMockDataIfPresent()
+        val today = LocalDate.now()
+        val oldest = today.minusDays(HISTORY_MAX_DAYS.toLong())
+        var start = trackingStartDate() ?: earliestRecordedDate() ?: today
+        if (start.isBefore(oldest)) start = oldest
+        if (start.isAfter(today)) start = today
 
-        // 1. Today's Record: ONLY included if user has explicitly logged/interacted today
-        if (hasLoggedToday) {
-            val todayTotal = 5
-            val todayPercent = (todayCompleted * 100) / todayTotal
-            val todayStreak = (todayCompleted == todayTotal)
-            historyList.add(
-                DailyRecord(
-                    dateKey = todayKey,
-                    dayLabel = getDayLabel(0),
-                    completedCount = todayCompleted,
-                    totalCount = todayTotal,
-                    scorePercent = todayPercent,
-                    isStreakMaintained = todayStreak
-                )
-            )
-        }
-
-        // 2. Past days: ONLY include past dates where user explicitly logged prayer entries.
-        // No fake mock baseline numbers! Empty history if no past user records exist.
-        for (i in 1..30) {
-            val pastKey = getDateKeyForDaysAgo(i)
-            if (prefs.getBoolean("user_has_logged_$pastKey", false) && prefs.contains("prayer_record_${pastKey}_completed")) {
-                val pastCompleted = prefs.getInt("prayer_record_${pastKey}_completed", 0)
-                val pastPercent = (pastCompleted * 100) / 5
-                val pastStreak = pastCompleted == 5
-                historyList.add(
-                    DailyRecord(
-                        dateKey = pastKey,
-                        dayLabel = getDayLabel(i),
-                        completedCount = pastCompleted,
-                        totalCount = 5,
-                        scorePercent = pastPercent,
-                        isStreakMaintained = pastStreak
-                    )
-                )
+        val history = ArrayList<DailyRecord>()
+        val backfill = prefs.edit()
+        var backfilled = false
+        var cursor = today
+        while (!cursor.isBefore(start)) {
+            val dateKey = cursor.toString()
+            val completed = MANDATORY_PRAYERS.count { prefs.getBoolean("prayer_habit_${dateKey}_$it", false) }
+            if (completed > 0) {
+                // Keep the cached count and the logged flag in step with the real records so the
+                // home widget and PrayerStreak read the same truth as this list.
+                if (!prefs.contains("prayer_record_${dateKey}_completed")) {
+                    backfill.putInt("prayer_record_${dateKey}_completed", completed)
+                    backfilled = true
+                }
+                if (!prefs.getBoolean("user_has_logged_$dateKey", false)) {
+                    backfill.putBoolean("user_has_logged_$dateKey", true)
+                    backfilled = true
+                }
             }
+            history += DailyRecord(
+                dateKey = dateKey,
+                dayLabel = getDayLabel((today.toEpochDay() - cursor.toEpochDay()).toInt()),
+                completedCount = completed,
+                totalCount = 5,
+                scorePercent = (completed * 100) / 5,
+                isStreakMaintained = completed == 5
+            )
+            cursor = cursor.minusDays(1)
         }
-
-        return historyList
+        if (backfilled) backfill.apply()
+        return history
     }
+
+    // --- Qada ledger: derived from dated prayer records, shared with the consistency timeline ---
+
+    /** One unperformed prayer on one date. Witr is a separate debt of the same day as Isha. */
+    private data class QadaOwed(val dateKey: String, val prayer: String, val prayerBn: String)
+
+    private fun makeupKey(dateKey: String, prayer: String) = "prayer_makeup_${dateKey}_$prayer"
+
+    private fun trackingStartDate(): LocalDate? =
+        prefs.getString("prayer_tracking_start_date", null)
+            ?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+
+    /** Earliest date any prayer record mentions, for installs restored without a stored start date. */
+    private fun earliestRecordedDate(): LocalDate? =
+        prefs.all.keys.asSequence().mapNotNull { key ->
+            val dateKey = when {
+                key.startsWith("prayer_habit_") -> key.removePrefix("prayer_habit_").take(10)
+                key.startsWith("prayer_record_") -> key.removePrefix("prayer_record_").take(10)
+                key.startsWith("user_has_logged_") -> key.removePrefix("user_has_logged_")
+                else -> null
+            }
+            dateKey?.takeIf { it.length == 10 }?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+        }.minOrNull()
+
+    /**
+     * Every (date, prayer) pair the ledger counts as unpaid, oldest first. The consistency timeline
+     * scans the same dates, so "missing days" and pending Qada can never describe different days.
+     */
+    private fun outstandingQadaEntries(): List<QadaOwed> {
+        val start = trackingStartDate() ?: return emptyList()
+        val todayKey = getTodayDateKey()
+        if (start.toString() >= todayKey) return emptyList()
+        val parsed = SimpleDateFormat("yyyy-MM-dd", Locale.US).parse(start.toString()) ?: return emptyList()
+        val calendar = Calendar.getInstance().apply { time = parsed }
+        val entries = ArrayList<QadaOwed>()
+        while (dateKeyFor(calendar) < todayKey) {
+            val dateKey = dateKeyFor(calendar)
+            MANDATORY_PRAYERS.forEachIndexed { index, prayer ->
+                if (!prefs.getBoolean("prayer_habit_${dateKey}_$prayer", false)) {
+                    entries += QadaOwed(dateKey, ALL_QADA_PRAYERS[index], prayer)
+                    if (prayer == "এশা") entries += QadaOwed(dateKey, "Witr", prayer)
+                }
+            }
+            calendar.add(Calendar.DAY_OF_YEAR, 1)
+        }
+        return entries
+    }
+
+    /** Prayers on [dateKey] completed as a Qada makeup rather than on time (shown on the timeline). */
+    fun makeupPrayers(dateKey: String): List<String> =
+        ALL_QADA_PRAYERS.filter { prefs.getBoolean(makeupKey(dateKey, it), false) }
 
     // Shared with the home-screen widget (PrayerStreak) so both always show the same number.
     private fun computeCurrentStreak(): Int =
@@ -2540,26 +2596,12 @@ class NoorUpViewModel(application: Application) : AndroidViewModel(application) 
      * treated as missed prayers.
      */
     private fun syncAutomaticQadaLedger() {
-        val startKey = prefs.getString("prayer_tracking_start_date", null) ?: return
-        val todayKey = getTodayDateKey()
+        // Derived, never stored per day: every unperformed fard since the tracking start is one
+        // owed Qada, and a fulfilled one is written onto the date it was owed (see fulfillQada).
+        // The timeline scans exactly these dates, so the two can no longer disagree.
         val automaticCounts = ALL_QADA_PRAYERS.associateWith { 0 }.toMutableMap()
-        if (startKey < todayKey) {
-            val calendar = Calendar.getInstance().apply {
-                time = SimpleDateFormat("yyyy-MM-dd", Locale.US).parse(startKey) ?: return
-            }
-            while (dateKeyFor(calendar) < todayKey) {
-                val dateKey = dateKeyFor(calendar)
-                MANDATORY_PRAYERS.forEachIndexed { index, prayer ->
-                    if (!prefs.getBoolean("prayer_habit_${dateKey}_$prayer", false)) {
-                        val qadaPrayer = ALL_QADA_PRAYERS[index]
-                        automaticCounts[qadaPrayer] = (automaticCounts[qadaPrayer] ?: 0) + 1
-                        if (prayer == "এশা") {
-                            automaticCounts["Witr"] = (automaticCounts["Witr"] ?: 0) + 1
-                        }
-                    }
-                }
-                calendar.add(Calendar.DAY_OF_YEAR, 1)
-            }
+        outstandingQadaEntries().forEach { owed ->
+            automaticCounts[owed.prayer] = (automaticCounts[owed.prayer] ?: 0) + 1
         }
 
         // Keep any user-entered Qada adjustment separate from the automatic count.
@@ -2654,6 +2696,7 @@ class NoorUpViewModel(application: Application) : AndroidViewModel(application) 
      */
     fun setHabitPrayer(dateKey: String, prayerName: String, newVal: Boolean) {
         ensureTodayRollover()
+        if (!newVal) clearMakeupIfSet(dateKey, prayerName)
         val selectedDateKey = dateKey
         val isSelectedDate = dateKey == habitDateKey
         val updatedMap = (if (isSelectedDate) _habitPrayers.value else loadHabitPrayers(dateKey)).toMutableMap().apply {
@@ -2678,9 +2721,7 @@ class NoorUpViewModel(application: Application) : AndroidViewModel(application) 
 
         _currentStreak.value = newStreak
         // Today's record is built from the map passed in: use the real today map when today is edited.
-        _consistencyHistory.value = computeConsistencyHistory(
-            if (isSelectedDate || dateKey == getTodayDateKey()) updatedMap else _habitPrayers.value
-        )
+        _consistencyHistory.value = computeConsistencyHistory()
         syncAutomaticQadaLedger()
         _pendingMissedDays.value = computePendingMissedDays()
         _journeyRevision.value += 1
@@ -2829,39 +2870,15 @@ class NoorUpViewModel(application: Application) : AndroidViewModel(application) 
         _totalMadeUpQada.value = prefs.getInt("qada_made_up_total", 0)
     }
 
+    /**
+     * The derived ledger already counts this day's unperformed prayers, so "Add to Qada" only
+     * acknowledges the day. Writing `qada_count_*` here used to be wiped by the next sync and
+     * double-counted prayers that were already owed.
+     */
     fun transferMissedPrayersToQada(dateKey: String) {
-        val prayerMapping = listOf(
-            "ফজর" to "Fajr",
-            "যোহর" to "Dhuhr",
-            "আসর" to "Asr",
-            "মাগরিব" to "Maghrib",
-            "এশা" to "Isha"
-        )
-        val alreadyTransferred = prefs.getBoolean("prayer_transferred_qada_$dateKey", false)
-        if (alreadyTransferred) return
-
-        val missedList = mutableListOf<String>()
-        for ((bn, en) in prayerMapping) {
-            val completed = prefs.getBoolean("prayer_habit_${dateKey}_$bn", false)
-            if (!completed) {
-                missedList.add(en)
-                if (bn == "এশা") {
-                    missedList.add("Witr")
-                }
-            }
-        }
-
-        if (missedList.isNotEmpty()) {
-            val cur = _qadaCounts.value.toMutableMap()
-            for (missed in missedList) {
-                val updated = (cur[missed] ?: 0) + 1
-                cur[missed] = updated
-                prefs.edit().putInt("qada_count_$missed", updated).apply()
-            }
-            _qadaCounts.value = cur
-        }
+        if (prefs.getBoolean("prayer_transferred_qada_$dateKey", false)) return
         prefs.edit().putBoolean("prayer_transferred_qada_$dateKey", true).apply()
-        _pendingMissedDays.value = computePendingMissedDays()
+        refreshConsistencyHistory()
     }
 
     // --- 2. Ambient Quran Focus Mode (verse-by-verse tadabbur, functional) ---
@@ -3222,7 +3239,42 @@ class NoorUpViewModel(application: Application) : AndroidViewModel(application) 
 
     /** Records a Qada prayer as fulfilled (user prayed the missed prayer). */
     fun fulfillQada(prayer: String) {
+        if ((_qadaCounts.value[prayer] ?: 0) <= 0) return
+        val owed = outstandingQadaEntries().firstOrNull { it.prayer == prayer }
+        if (owed != null) {
+            // The debt has a date: complete that day's prayer through the single write path, so the
+            // consistency timeline, streak, widgets and Journey all show the makeup. Its ledger
+            // count drops by itself because the prayer is no longer unperformed.
+            prefs.edit().putBoolean(makeupKey(owed.dateKey, prayer), true).apply()
+            setHabitPrayer(owed.dateKey, owed.prayerBn, true)
+
+            val totalMadeUp = prefs.getInt("qada_made_up_total", 0) + 1
+            prefs.edit()
+                .putInt("qada_made_up_$prayer", prefs.getInt("qada_made_up_$prayer", 0) + 1)
+                .putInt("qada_made_up_total", totalMadeUp)
+                .apply()
+            _totalMadeUpQada.value = totalMadeUp
+            syncAutomaticQadaLedger()
+            _journeyRevision.value += 1
+            return
+        }
+        // Undated debt added with the ledger's own "- " button: only the counter can move.
         updateQada(prayer, -1)
+    }
+
+    /** Undoing a made-up prayer removes its tag and its fulfilled credit, so totals cannot drift. */
+    private fun clearMakeupIfSet(dateKey: String, prayerBn: String) {
+        val en = com.example.ui.noorup.journey.Prayer.entries.firstOrNull { it.bnKey == prayerBn }?.en ?: return
+        if (!prefs.getBoolean(makeupKey(dateKey, en), false)) return
+        prefs.edit().remove(makeupKey(dateKey, en)).apply()
+        val prayerMadeUp = prefs.getInt("qada_made_up_$en", 0)
+        if (prayerMadeUp <= 0) return
+        val total = maxOf(0, prefs.getInt("qada_made_up_total", 0) - 1)
+        prefs.edit()
+            .putInt("qada_made_up_$en", prayerMadeUp - 1)
+            .putInt("qada_made_up_total", total)
+            .apply()
+        _totalMadeUpQada.value = total
     }
 
     /** Records an additional missed Qada prayer (user missed another prayer). */
